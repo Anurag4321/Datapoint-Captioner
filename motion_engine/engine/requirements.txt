@@ -1,0 +1,10 @@
+# Core
+numpy>=1.26
+pyyaml>=6.0
+tqdm>=4.66
+
+# Computer Vision
+opencv-python>=4.9.0
+
+# YOLOv8 (for pose)
+ultralytics>=8.2.0

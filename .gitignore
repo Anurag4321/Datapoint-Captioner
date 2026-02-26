@@ -1,0 +1,11 @@
+venv/
+.venv/
+__pycache__/
+*.pt
+*.pth
+*.ts
+*.mp4
+data/
+datasets/
+outputs/
+.env

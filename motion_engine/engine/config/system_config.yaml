@@ -1,0 +1,9 @@
+video:
+  input_path: "data/raw_videos/video2345.mp4"
+  target_fps: 10
+
+output:
+  debug_frame_dir: "outputs/debug_frames"
+
+sampling:
+  max_frames: null
