@@ -1,8 +1,8 @@
 import cv2
 import numpy as np
 
-from motion_gate.optical_flow import compute_dense_optical_flow, flow_magnitude
-from motion_gate.motion_energy import MotionEnergyBuffer
+from motion_engine.engine.motion_gate.optical_flow import compute_dense_optical_flow, flow_magnitude
+from motion_engine.engine.motion_gate.motion_energy import MotionEnergyBuffer
 
 
 class MotionGate:

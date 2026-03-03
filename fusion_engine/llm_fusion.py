@@ -1,46 +1,70 @@
-# fusion_engine/llm_fusion.py
-
 import json
+import requests
 import os
-from openai import OpenAI
+import re
 
+
+# ---------------------------------------------------------
+# MOTION COMPRESSION (CRITICAL FOR LONG VIDEOS)
+# ---------------------------------------------------------
+
+def compress_motion_timeline(motion_data, min_duration=0.5):
+    """
+    Merge consecutive motion windows with same action.
+    Remove extremely short segments.
+    """
+
+    if not motion_data:
+        return []
+
+    compressed = []
+    current = motion_data[0].copy()
+
+    for entry in motion_data[1:]:
+        if entry["motion"] == current["motion"]:
+            current["end"] = entry["end"]
+        else:
+            duration = current["end"] - current["start"]
+            if duration >= min_duration:
+                compressed.append(current)
+            current = entry.copy()
+
+    # append last
+    duration = current["end"] - current["start"]
+    if duration >= min_duration:
+        compressed.append(current)
+
+    return compressed
+
+# ---------------------------------------------------------
+# SAFE JSON EXTRACTION FROM LLM OUTPUT
+# ---------------------------------------------------------
+
+def extract_json_from_response(text):
+    try:
+        return json.loads(text)
+    except:
+        pass
+
+    match = re.search(r'\{.*\}', text, re.DOTALL)
+    if match:
+        try:
+            return json.loads(match.group())
+        except:
+            pass
+
+    raise ValueError("Could not parse JSON from LLM response.")
+
+
+# ---------------------------------------------------------
+# PROMPT BUILDER (NO F-STRING JSON BUGS)
+# ---------------------------------------------------------
 
 def build_prompt(caption_data, motion_data):
-    return f"""
-You are a strict laboratory compliance auditing system.
+    caption_json = json.dumps(caption_data, indent=2, ensure_ascii=False)
+    motion_json = json.dumps(motion_data, indent=2, ensure_ascii=False)
 
-You are given structured perception data from CCTV footage.
-
-VISUAL OBSERVATIONS:
-{json.dumps(caption_data, indent=2)}
-
-MOTION OBSERVATIONS:
-{json.dumps(motion_data, indent=2)}
-
-Evaluate compliance against the following Standard Operating Procedure (SOP):
-
-RULE 1:
-Person shall take cleaned utensils for analysis of sample.
-
-RULE 2:
-Person shall write analysis result in record.
-
-RULE 3:
-Person shall keep the lab and work bench neat and clean.
-
-RULE 4:
-After completion of analysis, utensil shall properly be kept at designated place.
-
-For EACH rule:
-
-- Output: COMPLIANT / NON-COMPLIANT / INSUFFICIENT EVIDENCE
-- Provide clear supporting evidence from observations.
-- Mention time ranges if available.
-- Do NOT speculate beyond visible data.
-- If evidence is unclear, choose INSUFFICIENT EVIDENCE.
-
-Output STRICTLY in this JSON format:
-
+    json_format = """
 {
   "rule_1": {
     "status": "",
@@ -63,26 +87,102 @@ Output STRICTLY in this JSON format:
     "time_range": ""
   }
 }
-"""
+""".strip()
 
+    prompt = (
+        "You are a strict laboratory compliance auditing system.\n\n"
+        "You are given structured perception data extracted from CCTV footage.\n\n"
 
-def generate_summary(caption_data, motion_data):
-    api_key = os.getenv("OPENAI_API_KEY")
+        "VISUAL OBSERVATIONS (CAPTIONS):\n"
+        f"{caption_json}\n\n"
 
-    if not api_key:
-        raise Exception("OPENAI_API_KEY not set in environment variables.")
+        "MOTION OBSERVATIONS:\n"
+        f"{motion_json}\n\n"
 
-    client = OpenAI(api_key=api_key)
+        "Evaluate compliance against the following SOP:\n"
+        "RULE 1: Person shall take cleaned utensils for analysis of sample.\n"
+        "RULE 2: Person shall write analysis result in record.\n"
+        "RULE 3: Person shall keep the lab and work bench neat and clean.\n"
+        "RULE 4: After completion of analysis, utensil shall properly be kept at designated place.\n\n"
 
-    prompt = build_prompt(caption_data, motion_data)
+        "For EACH rule, output one of:\n"
+        "COMPLIANT / NON-COMPLIANT / INSUFFICIENT EVIDENCE.\n\n"
 
-    response = client.chat.completions.create(
-        model="gpt-4o",
-        messages=[
-            {"role": "system", "content": "You are an expert multimodal reasoning AI."},
-            {"role": "user", "content": prompt}
-        ],
-        temperature=0.15  # low = more factual, less hallucination
+        "Use evidence from observations and mention time ranges if possible.\n"
+        "Do NOT speculate.\n\n"
+
+        "Output STRICTLY in this JSON format:\n"
+        f"{json_format}"
     )
 
-    return response.choices[0].message.content.strip()
+    return prompt
+
+
+# ---------------------------------------------------------
+# MAIN SUMMARY GENERATOR
+# ---------------------------------------------------------
+
+def generate_summary(caption_data, motion_data, video_path):
+    print(">>> Compressing motion timeline...")
+
+    compressed_motion = compress_motion_timeline(motion_data)
+
+    print(f">>> Motion windows: {len(motion_data)}")
+    print(f">>> Compressed segments: {len(compressed_motion)}")
+
+    MAX_SEGMENTS = 120
+    if len(compressed_motion) > MAX_SEGMENTS:
+        compressed_motion = compressed_motion[:MAX_SEGMENTS]
+        print(f">>> Motion segments truncated to {MAX_SEGMENTS}")
+
+    prompt = build_prompt(caption_data, compressed_motion)
+
+    print(">>> Sending to LLM...")
+
+    response = requests.post(
+        "http://localhost:11434/api/generate",
+        json={
+            "model": "llama3.2:latest",
+            "prompt": prompt,
+            "stream": False
+        }
+    )
+
+    if response.status_code != 200:
+        raise RuntimeError(f"LLM request failed: {response.text}")
+
+    result = response.json()
+    raw_text = result.get("response", "")
+
+    parsed_json = extract_json_from_response(raw_text)
+
+    # -----------------------------------
+    # SINGLE MASTER JSON FILE (APPEND)
+    # -----------------------------------
+    OUTPUT_DIR = "outputs"
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+    master_file = os.path.join(OUTPUT_DIR, "video_summaries.json")
+
+    video_name = os.path.splitext(os.path.basename(video_path))[0]
+
+    # Load existing data if file exists
+    if os.path.exists(master_file):
+        with open(master_file, "r", encoding="utf-8") as f:
+            try:
+                all_data = json.load(f)
+            except:
+                all_data = {}
+    else:
+        all_data = {}
+
+    # Add / overwrite entry for this video
+    all_data[video_name] = parsed_json
+
+    # Save updated master file
+    with open(master_file, "w", encoding="utf-8") as f:
+        json.dump(all_data, f, indent=2, ensure_ascii=False)
+
+    print(f">>> Updated master summary file: {master_file}")
+
+    return parsed_json

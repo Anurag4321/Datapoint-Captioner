@@ -8,7 +8,7 @@ from fusion_engine.llm_fusion import generate_summary
 def main():
     print("\n=== MULTIMODAL VIDEO INTELLIGENCE ===\n")
 
-    video_path = r"D:\anurag\internship\action_understanding_system\data\cctv\clips\clip_017.mp4"
+    video_path = r"C:\Users\Santhosh\Desktop\cap_data\Datapoint-Captioner\video\clip_041.mp4"
 
     caption_data, motion_data = run_parallel(video_path)
 
@@ -16,7 +16,7 @@ def main():
 
     print("Generating final multimodal summary...\n")
 
-    final_summary = generate_summary(caption_data, motion_data)
+    final_summary = generate_summary(caption_data, motion_data, video_path)
 
     print("=== FINAL VIDEO SUMMARY ===\n")
     print(final_summary)

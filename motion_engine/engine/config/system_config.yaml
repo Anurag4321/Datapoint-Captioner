@@ -1,9 +1,13 @@
 video:
-  input_path: "data/raw_videos/video2345.mp4"
-  target_fps: 10
+  target_fps: 2
+  motion_long_side: 640      # downscale for pose stage
+  max_frames: null           # allow full video but streaming
 
-output:
-  debug_frame_dir: "outputs/debug_frames"
+window:
+  duration_sec: 1.0
 
-sampling:
-  max_frames: null
+pose:
+  min_pose_confidence: 0.25
+
+performance:
+  pose_samples_per_window: 5

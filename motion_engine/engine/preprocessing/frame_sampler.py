@@ -3,7 +3,7 @@ import cv2
 import math
 from typing import List, Tuple
 
-from preprocessing.video_reader import VideoReader
+from motion_engine.engine.preprocessing.video_reader import VideoReader
 
 
 class FrameSampler:

@@ -1,7 +1,7 @@
 video:
-  sample_fps: 1           # frames per second to sample
-  max_frames: 48          # cap for testing (small clips)
-  resize_width: 640
+  sample_fps: 2           # frames per second to sample
+  max_frames: 500          # cap for testing (small clips)
+  resize_width: 384
 
 gating:
   enabled: false          # keep false for now; true for scaling

@@ -1,20 +1,17 @@
 # motion_engine/run.py
 
 import os
-import sys
 import yaml
 import numpy as np
 import cv2
 
-# Add path to action_understanding_system
-ACTION_SYS_PATH = r"D:\anurag\internship\action_understanding_system"
-if ACTION_SYS_PATH not in sys.path:
-    sys.path.insert(0, ACTION_SYS_PATH)
+try:
+    import torch
+except Exception:
+    torch = None
 
-from preprocessing.frame_sampler import FrameSampler
-from motion_gate.motion_gate import MotionGate
-from temporal_sampling.window_generator import WindowGenerator
-from pose.pose_extractor import PoseExtractor
+from motion_engine.engine.motion_gate.motion_gate import MotionGate
+from motion_engine.engine.pose.pose_extractor import PoseExtractor
 
 
 def compute_window_statistics(poses):
@@ -44,7 +41,7 @@ def compute_window_statistics(poses):
         "vertical_var": vertical_var,
         "mean_arm": mean_arm,
         "mean_leg": mean_leg,
-        "velocity": velocity
+        "velocity": velocity,
     }
 
 
@@ -58,92 +55,141 @@ def classify_window(stats, prev_action=None):
 
     if v < -40 and vvar > 200:
         return "jumping"
-
     if prev_action == "jumping" and v > 20:
         return "landing"
-
     if h > 35 and leg > arm:
         return "walking"
-
     if arm > leg * 1.3 and arm > 15:
         return "arm_gesture"
-
     if vel < 2:
         return "idle"
-
     return "dynamic_movement"
+
+
+def _pick_device() -> str:
+    if torch is not None:
+        try:
+            if torch.cuda.is_available():
+                return "cuda"
+        except Exception:
+            pass
+    return "cpu"
+
+
+def _resize_keep_aspect(frame_bgr, long_side=640):
+    """Downscale large frames early. Keeps aspect ratio."""
+    if long_side is None or long_side <= 0:
+        return frame_bgr
+
+    h, w = frame_bgr.shape[:2]
+    m = max(h, w)
+    if m <= long_side:
+        return frame_bgr
+
+    scale = long_side / float(m)
+    nh, nw = int(h * scale), int(w * scale)
+    nh = max(1, nh)
+    nw = max(1, nw)
+    return cv2.resize(frame_bgr, (nw, nh), interpolation=cv2.INTER_AREA)
 
 
 def run_motion(video_path):
     print(">>> Motion engine started")
 
-    with open(
-        os.path.join(ACTION_SYS_PATH, "config/system_config.yaml"),
-        "r"
-    ) as f:
+    # --------- Load config ----------
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    config_path = os.path.join(base_dir, "engine", "config", "system_config.yaml")
+    with open(config_path, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
 
-    # Override video path
-    cfg["video"]["input_path"] = video_path
+    target_fps = float(cfg.get("video", {}).get("target_fps", 2))
+    window_duration = float(cfg.get("window", {}).get("duration_sec", 1.0))
 
-    sampler = FrameSampler(
-        video_path=cfg["video"]["input_path"],
-        target_fps=cfg["video"]["target_fps"],
-        output_dir=cfg["output"]["debug_frame_dir"],
-        max_frames=None
-    )
+    # Downscale for motion/pose stage (critical for high-res videos)
+    motion_long_side = int(cfg.get("video", {}).get("motion_long_side", 640))
 
-    frames = sampler.sample_and_save()
-    frame_map = dict(frames)
+    # --------- Open video ----------
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        raise RuntimeError(f"Could not open video: {video_path}")
 
+    src_fps = cap.get(cv2.CAP_PROP_FPS)
+    if not src_fps or src_fps <= 0:
+        src_fps = 25.0
+
+    stride = max(1, int(round(src_fps / target_fps))) if target_fps > 0 else 1
+
+    # Number of sampled frames per window
+    window_len = max(1, int(round(target_fps * window_duration)))
+
+    # --------- Initialize components ----------
     gate = MotionGate()
-    frame_indices = []
 
-    for idx, path in frames:
-        frame = cv2.imread(path)
-        if frame is None:
-            continue
-        gate.process_frame(frame)
-        frame_indices.append(idx)
+    device = _pick_device()
+    try:
+        extractor = PoseExtractor(device=device, use_fp16=True)
+    except TypeError:
+        extractor = PoseExtractor()
 
-    fps = sampler.reader.fps
-    window_generator = WindowGenerator(fps=fps, window_duration=1.0)
-    windows = window_generator.generate_windows(frame_indices)
-
-    extractor = PoseExtractor()
-
+    # IMPORTANT: initialize these BEFORE loop
     motion_timeline = []
     prev_action = None
 
-    for window in windows:
-        indices = np.linspace(0, len(window) - 1, 7).astype(int)
-        selected = [window[i] for i in indices]
+    # --------- Streaming window buffers ----------
+    window_frames = []
+    window_indices = []
 
-        poses = []
+    idx = 0
 
-        for idx in selected:
-            frame = cv2.imread(frame_map[idx])
-            result = extractor.extract(frame)
-            if result["has_pose"]:
-                poses.append(result["keypoints"])
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            break
 
-        if len(poses) < 3:
-            action = "idle"
-        else:
-            stats = compute_window_statistics(poses)
-            action = classify_window(stats, prev_action)
+        if idx % stride == 0:
+            # downscale early
+            frame_small = _resize_keep_aspect(frame, long_side=motion_long_side)
 
-        prev_action = action
+            # motion gate update (kept for future use; doesn’t affect classification yet)
+            gate.process_frame(frame_small)
 
-        start_time = window[0] / fps
-        end_time = window[-1] / fps
+            window_frames.append(frame_small)
+            window_indices.append(idx)
 
-        motion_timeline.append({
-            "start": start_time,
-            "end": end_time,
-            "motion": action
-        })
+            # when window is full → analyze immediately
+            if len(window_frames) >= window_len:
+                poses = []
+
+                # sample only 5 frames from this window for pose (lighter & stable)
+                sel = np.linspace(0, len(window_frames) - 1, 5).astype(int)
+
+                for i in sel:
+                    result = extractor.extract(window_frames[i])
+                    if result.get("has_pose"):
+                        poses.append(result["keypoints"])
+
+                if len(poses) < 3:
+                    action = "idle"
+                else:
+                    stats = compute_window_statistics(poses)
+                    action = classify_window(stats, prev_action)
+
+                prev_action = action
+
+                start_time = window_indices[0] / src_fps
+                end_time = window_indices[-1] / src_fps
+
+                motion_timeline.append(
+                    {"start": start_time, "end": end_time, "motion": action}
+                )
+
+                # clear for next window
+                window_frames.clear()
+                window_indices.clear()
+
+        idx += 1
+
+    cap.release()
 
     print(f">>> Generated {len(motion_timeline)} motion windows")
-
     return motion_timeline

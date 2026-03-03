@@ -19,16 +19,17 @@ class OllamaLlavaCaptioner:
         model: str = "minicpm-v",
         base_url: str = "http://localhost:11434",
         prompt: str | None = None,
-        resize_long_side: int = 256,
-        jpeg_quality: int = 85,
+        resize_long_side: int = 192,
+        jpeg_quality: int = 60,
         timeout_sec: int = 180,
+        batch_size: int = 8,
     ):
         self.model = model
         self.base_url = base_url.rstrip("/")
         self.resize_long_side = int(resize_long_side)
         self.jpeg_quality = int(jpeg_quality)
         self.timeout_sec = int(timeout_sec)
-
+        self.batch_size = max(1, int(batch_size))
         # This prompt style works well for CCTV / industrial scenes
         self.prompt = prompt or (
             "Analyze the sequence of frames as a continuous video clip. "
@@ -52,15 +53,19 @@ class OllamaLlavaCaptioner:
         if m <= self.resize_long_side:
             return img
         scale = self.resize_long_side / float(m)
-        nw, nh = int(w * scale), int(h * scale)
-        return img.resize((nw, nh))
+        nw, nh = max(1, int(w * scale)), max(1, int(h * scale))
+        return img.resize((nw, nh), resample=Image.BILINEAR)
 
     def _pil_to_base64_jpeg(self, img: Image.Image) -> str:
         buf = io.BytesIO()
         img.save(buf, format="JPEG", quality=self.jpeg_quality)
         return base64.b64encode(buf.getvalue()).decode("utf-8")
 
-    def _caption_one(self, img_b64: str) -> str:
+    def _caption_batch(self, imgs_b64: List[str]) -> str:
+        """
+        Send multiple images in a single Ollama chat request.
+        Most Ollama vision models accept a list of base64 images under "images".
+        """
         url = f"{self.base_url}/api/chat"
         payload = {
             "model": self.model,
@@ -69,18 +74,21 @@ class OllamaLlavaCaptioner:
                 {
                     "role": "user",
                     "content": self.prompt,
-                    "images": [img_b64],
+                    "images": imgs_b64,
                 }
             ],
         }
         r = requests.post(url, json=payload, timeout=self.timeout_sec)
         r.raise_for_status()
         data = r.json()
-        # Ollama chat response format: {"message": {"content": "..."}}
         text = data.get("message", {}).get("content", "")
         return (text or "").strip()
-
+    
     def caption(self, timed_frames: List[Tuple[float, np.ndarray]]) -> ClipCaption:
+        """
+        timed_frames: list of (time_sec, frame_bgr)
+        Returns a ClipCaption containing a joined caption and per-frame evidence.
+        """
         if not timed_frames:
             return ClipCaption(0.0, 0.0, "Empty clip.", [])
 
@@ -88,20 +96,32 @@ class OllamaLlavaCaptioner:
         evidence: List[FrameEvidence] = []
         caps: List[Tuple[float, str]] = []
 
-        for t, frame in timed_frames:
-            pil = self._bgr_to_pil(frame)
-            pil = self._resize_pil(pil)
-            img_b64 = self._pil_to_base64_jpeg(pil)
+        # Process in batches to reduce HTTP overhead and improve GPU utilization in Ollama
+        bs = self.batch_size
+        for i in range(0, len(timed_frames), bs):
+            chunk = timed_frames[i : i + bs]
+            imgs: List[str] = []
+            times: List[float] = []
+
+            for t, frame in chunk:
+                pil = self._bgr_to_pil(frame)
+                pil = self._resize_pil(pil)
+                imgs.append(self._pil_to_base64_jpeg(pil))
+                times.append(t)
 
             try:
-                cap = self._caption_one(img_b64)
+                batch_caption = self._caption_batch(imgs)
             except Exception as e:
-                cap = f"[caption_error: {e}]"
+                batch_caption = f"[caption_error: {e}]"
 
-            caps.append((t, cap))
-            evidence.append(FrameEvidence(t_sec=t, tags=["captioned_llava"], extra={}))
+            # Attach the same batch-level caption to each frame timestamp
+            # (If you want distinct captions per frame, we can change the prompt and response parsing.)
+            for t in times:
+                caps.append((t, batch_caption))
+                evidence.append(FrameEvidence(t_sec=t, tags=["captioned_ollama_batch"], extra={"batch_size": len(times)}))
 
         joined = " | ".join([f"t={t:.1f}s: {c}" for t, c in caps])
+
         return ClipCaption(
             start_sec=timed_frames[0][0],
             end_sec=timed_frames[-1][0],
