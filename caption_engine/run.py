@@ -6,6 +6,7 @@ import yaml
 from caption_engine.model.ppe_system.video_io import iter_sampled_frames
 from caption_engine.model.ppe_system.gating import motion_filter_frames
 from caption_engine.model.ppe_system.captioner_llava_ollama import OllamaLlavaCaptioner
+from caption_engine.model.ppe_system.captioner_openai import OpenAIVideoCaptioner
 
 
 def _load_config():
@@ -41,6 +42,7 @@ def run_caption(video_path):
         max_frames=cfg["video"]["max_frames"],
     ):
         timed_frames.append((t, frame))
+    print("Total sampled frames:", len(timed_frames))
 
     if not timed_frames:
         return []
@@ -57,27 +59,34 @@ def run_caption(video_path):
             pre_pad=mf_cfg.get("pre_pad", 1),
             post_pad=mf_cfg.get("post_pad", 1),
         )
+    
     else:
         filtered_frames = timed_frames
-
+    print("Frames after motion filter:", len(filtered_frames))
     if not filtered_frames:
         return []
 
     # -----------------------------------
     # 3) Captioning via Ollama
     # -----------------------------------
-    captioner = OllamaLlavaCaptioner(
-        model="llava:7b",                 # faster GPU model
-        base_url="http://localhost:11434",
-        # prompt=(
-        #     "Describe only the main human action. "
-        #     "Ignore background. "
-        #     "Use short factual phrase."
-        # ),
-        resize_long_side=192,            # faster inference
-        jpeg_quality=60,                 # smaller payload
-        timeout_sec=120,
-        batch_size=2                     # GPU batching
+    # captioner = OllamaLlavaCaptioner(
+    #     model="minicpm-v",                 # faster GPU model
+    #     base_url="http://localhost:11434",
+    #     # prompt=(
+    #     #     "Describe only the main human action. "
+    #     #     "Ignore background. "
+    #     #     "Use short factual phrase."
+    #     # ),
+    #     resize_long_side=192,            # faster inference
+    #     jpeg_quality=60,                 # smaller payload
+    #     timeout_sec=120,
+    #     batch_size=1                     # GPU batching
+    # )
+    captioner = OpenAIVideoCaptioner(
+        model="gpt-4o-mini",
+        resize_long_side=256,
+        jpeg_quality=60,
+        max_frames=6
     )
 
     clip_caption = captioner.caption(filtered_frames)

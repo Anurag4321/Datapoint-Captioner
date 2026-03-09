@@ -2,7 +2,10 @@ import json
 import requests
 import os
 import re
+from openai import OpenAI
+import dotenv
 
+dotenv.load_dotenv()
 
 # ---------------------------------------------------------
 # MOTION COMPRESSION (CRITICAL FOR LONG VIDEOS)
@@ -122,6 +125,71 @@ def build_prompt(caption_data, motion_data):
 # MAIN SUMMARY GENERATOR
 # ---------------------------------------------------------
 
+# def generate_summary(caption_data, motion_data, video_path):
+#     print(">>> Compressing motion timeline...")
+
+#     compressed_motion = compress_motion_timeline(motion_data)
+
+#     print(f">>> Motion windows: {len(motion_data)}")
+#     print(f">>> Compressed segments: {len(compressed_motion)}")
+
+#     MAX_SEGMENTS = 120
+#     if len(compressed_motion) > MAX_SEGMENTS:
+#         compressed_motion = compressed_motion[:MAX_SEGMENTS]
+#         print(f">>> Motion segments truncated to {MAX_SEGMENTS}")
+
+#     prompt = build_prompt(caption_data, compressed_motion)
+
+#     print(">>> Sending to LLM...")
+
+#     response = requests.post(
+#         "http://localhost:11434/api/generate",
+#         json={
+#             "model": "llama3.2:latest",
+#             "prompt": prompt,
+#             "stream": False
+#         }
+#     )
+
+#     if response.status_code != 200:
+#         raise RuntimeError(f"LLM request failed: {response.text}")
+
+#     result = response.json()
+#     raw_text = result.get("response", "")
+
+#     parsed_json = extract_json_from_response(raw_text)
+
+#     # -----------------------------------
+#     # SINGLE MASTER JSON FILE (APPEND)
+#     # -----------------------------------
+#     OUTPUT_DIR = "outputs"
+#     os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+#     master_file = os.path.join(OUTPUT_DIR, "video_summaries.json")
+
+#     video_name = os.path.splitext(os.path.basename(video_path))[0]
+
+#     # Load existing data if file exists
+#     if os.path.exists(master_file):
+#         with open(master_file, "r", encoding="utf-8") as f:
+#             try:
+#                 all_data = json.load(f)
+#             except:
+#                 all_data = {}
+#     else:
+#         all_data = {}
+
+#     # Add / overwrite entry for this video
+#     all_data[video_name] = parsed_json
+
+#     # Save updated master file
+#     with open(master_file, "w", encoding="utf-8") as f:
+#         json.dump(all_data, f, indent=2, ensure_ascii=False)
+
+#     print(f">>> Updated master summary file: {master_file}")
+
+#     return parsed_json
+
 def generate_summary(caption_data, motion_data, video_path):
     print(">>> Compressing motion timeline...")
 
@@ -139,20 +207,23 @@ def generate_summary(caption_data, motion_data, video_path):
 
     print(">>> Sending to LLM...")
 
-    response = requests.post(
-        "http://localhost:11434/api/generate",
-        json={
-            "model": "llama3.2:latest",
-            "prompt": prompt,
-            "stream": False
-        }
+    api_key = os.getenv("OPENAI_API_KEY")
+    if not api_key:
+        raise Exception("OPENAI_API_KEY not set in environment variables.")
+
+    client = OpenAI(api_key=api_key)
+
+    response = client.chat.completions.create(
+        model="gpt-4o-mini",
+        messages=[
+            {"role": "system", "content": "You are an expert multimodal reasoning AI."},
+            {"role": "user", "content": prompt}
+        ],
+        temperature=0.15
     )
 
-    if response.status_code != 200:
-        raise RuntimeError(f"LLM request failed: {response.text}")
-
-    result = response.json()
-    raw_text = result.get("response", "")
+    # ✅ Correct extraction
+    raw_text = response.choices[0].message.content
 
     parsed_json = extract_json_from_response(raw_text)
 
@@ -163,10 +234,8 @@ def generate_summary(caption_data, motion_data, video_path):
     os.makedirs(OUTPUT_DIR, exist_ok=True)
 
     master_file = os.path.join(OUTPUT_DIR, "video_summaries.json")
-
     video_name = os.path.splitext(os.path.basename(video_path))[0]
 
-    # Load existing data if file exists
     if os.path.exists(master_file):
         with open(master_file, "r", encoding="utf-8") as f:
             try:
@@ -176,13 +245,16 @@ def generate_summary(caption_data, motion_data, video_path):
     else:
         all_data = {}
 
-    # Add / overwrite entry for this video
     all_data[video_name] = parsed_json
 
-    # Save updated master file
     with open(master_file, "w", encoding="utf-8") as f:
         json.dump(all_data, f, indent=2, ensure_ascii=False)
 
     print(f">>> Updated master summary file: {master_file}")
 
     return parsed_json
+
+
+
+
+    

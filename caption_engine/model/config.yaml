@@ -36,7 +36,7 @@ actions:
 
 motion_filter:
   enabled: true
-  thresh: 0.02
+  thresh: 0.01
   pre_pad: 1
   post_pad: 1
 
